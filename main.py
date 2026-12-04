@@ -11,7 +11,14 @@ below) -> Platt-style calibration -> adaptive pick count by expected score.
 Usage: main.py [input_path output_path]
   No args: discover the single *.in file under /input, write
   /output/<id>.out. Pure stdlib, no network, deterministic.
-"""
+  /input discovery: the *.in files are sorted lexicographically and the
+  first one is used, so the choice is deterministic even if several
+  .in files are present (the pack normally mounts exactly one)."""
+
+import json
+import math
+import os
+import sys
 
 import json
 import math
@@ -78,11 +85,22 @@ def features(g, drift):
     """The 12 snapshot-only features for one game.
 
     "Series median" is the median over the full daily_visits series as
-    given (including zeros). Divisions by the median use max(median, 1);
-    winsorizing caps each day at 3x the median, and if the median is 0
-    no capping is applied. "First week" = days 1-7, "second week" =
-    days 8-14; for a short (7-day) series the second week is empty and
-    its median is 0. Feature 11 divides by the actual series length.
+    given (including zeros). Zeros are kept in the median on purpose:
+    a game that only started seeing traffic in the last few days must
+    not look like a steady performer, so its median stays low and the
+    spike/recency ratios stay honest. Divisions by the median use
+    max(median, 1): with a median of 0 the ratio would be undefined,
+    and a median below 1 would inflate a single visit into a huge
+    ratio; flooring at 1 keeps those ratios bounded and comparable.
+    Winsorizing caps each day at 3x the median: a single viral day
+    (up to 20x the median in the practice data) must not dominate the
+    trend or the last-7 median, while a 3x cap still lets a genuine
+    2-3x level shift through; if the median is 0 no capping is
+    applied, because any positive cap would be 0 and would erase the
+    only signal a brand-new game has. "First week" = days 1-7,
+    "second week" = days 8-14; for a short (7-day) series the second
+    week is empty and its median is 0. Feature 11 divides by the
+    actual series length.
     """
     d = g.get("daily_visits") or []
     n = len(d)
@@ -106,7 +124,10 @@ def features(g, drift):
     #    brand-new games (only 3-4 positive days, all at the end), whose
     #    standardized slopes reach +4 SD and drive false-positive top
     #    picks on nothing-weeks. The first week is the stable trend
-    #    window; recent momentum is already carried by F1/F2/F6.
+    #    window; recent momentum is already carried by F1/F2/F6. This
+    #    is deliberately not the last-7 slope either: the last week is
+    #    where a breakout's spike lands, and a slope there would just
+    #    re-measure the spike F5/F6 already capture.
     pts = [(i, math.log(v)) for i, v in enumerate(w[:7]) if v > 0]
     if len(pts) >= 3:
         xs = [p[0] for p in pts]
@@ -176,7 +197,12 @@ def choose_picks(scored, drift):
     exp_b = min(sum(ps), float(MAX_PICKS))
     ceil_eb = int(math.ceil(exp_b))
     wts = _rank_weights(MAX_PICKS)
-    # P(no breakout at all) over all eligible games.
+    # P(no breakout at all) over ALL eligible games, not just the top
+    # 10: the k=0 option must be scored against the whole candidate
+    # pool, because a game ranked 11th could still be the breakout and
+    # picking nothing only wins if none of them breaks out. Using only
+    # the top 10 would understate P(none) and bias the choice toward
+    # picking when the honest expected score says stay out.
     log_none = 0.0
     for p in ps:
         log_none += math.log1p(-p)
@@ -205,6 +231,10 @@ def main(argv):
     elif len(argv) == 2:
         in_path, out_path = argv[1], None
     else:
+        # Deterministic discovery: sort the *.in names and take the
+        # first. The pack normally mounts exactly one file; if several
+        # are present this rule fixes which one is read instead of
+        # depending on directory order.
         inputs = sorted(
             f for f in os.listdir("/input") if f.endswith(".in")
         )
